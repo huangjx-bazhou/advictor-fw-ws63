@@ -4,7 +4,13 @@
 #===============================================================================
 set(COMPONENT_NAME "advictor")
 
-if(CONFIG_ENABLE_FEATURES)
+set(SOURCES
+)
+
+set(PUBLIC_HEADER
+)
+
+if(DEFINED CONFIG_ENABLE_FEATURES)
     add_subdirectory_if_exist(features)
 endif()
 
@@ -16,7 +22,7 @@ set(MAIN_COMPONENT
     false
 )
 
-if(CONFIG_ENABLE_FEATURES)
+if(DEFINED CONFIG_ENABLE_FEATURES)
     install_sdk("${CMAKE_CURRENT_SOURCE_DIR}/features" "*")
 endif()
 
