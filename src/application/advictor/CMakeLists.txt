@@ -4,8 +4,8 @@
 #===============================================================================
 set(COMPONENT_NAME "advictor")
 
-if(CONFIG_ENABLE_GATEWAY)
-    add_subdirectory_if_exist(gateway)
+if(CONFIG_ENABLE_FEATURES)
+    add_subdirectory_if_exist(features)
 endif()
 
 set(WHOLE_LINK
@@ -16,8 +16,8 @@ set(MAIN_COMPONENT
     false
 )
 
-if(CONFIG_ENABLE_GATEWAY)
-    install_sdk("${CMAKE_CURRENT_SOURCE_DIR}/gateway" "*")
+if(CONFIG_ENABLE_FEATURES)
+    install_sdk("${CMAKE_CURRENT_SOURCE_DIR}/features" "*")
 endif()
 
 build_component()

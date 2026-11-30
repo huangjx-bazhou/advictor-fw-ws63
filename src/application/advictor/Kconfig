@@ -3,14 +3,14 @@
 # Copyright (c) HiSilicon (Shanghai) Technologies Co., Ltd. 2023-2023. All rights reserved.
 #===============================================================================
 
-config ENABLE_GATEWAY
+config ENABLE_FEATURES
     bool
-    prompt "Enable gateway."
+    prompt "Enable features."
     default y
     depends on ADVICTOR_ENABLE
     help
-        This option means enable the gateway.
+        This option means enable the features.
 
-if ENABLE_GATEWAY
-    osource "application/advictor/gateway/Kconfig"
+if ENABLE_FEATURES
+    osource "application/advictor/features/Kconfig"
 endif
