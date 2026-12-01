@@ -54,15 +54,7 @@ static int sle_client_init(void *data)
     g_seek_cbk.seek_result_cb = sle_seek_result_cb;
     sle_announce_seek_register_callbacks(&g_seek_cbk);
 
-    errcode_t err = enable_sle();
-
-    if (ERRCODE_SUCC == err) {
-        SLE_CLIENT_LOG("enable_sle() success");
-    } else {
-        SLE_CLIENT_LOG("enable_sle() failed, errcode:0x%02X", err);
-    }
-
-    return err;
+    return enable_sle();
 }
 
 static void sle_client_entry(void)
