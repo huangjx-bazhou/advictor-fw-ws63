@@ -12,12 +12,123 @@ static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t g_connect_cbk = {0};
 static ssapc_callbacks_t g_ssapc_cbk = {0};
 
+/**
+ * @brief 设置 SLE 默认连接参数，在发起连接前由 sle_enable_cb 调用
+ * @return ERRCODE_SLE_SUCCESS 设置成功；否则为错误码
+ * @note 本函数配置的是"建链阶段"参数，与 sle_start_scan 里"发现设备阶段"的
+ *       seek_interval/seek_window 是两套独立参数，不要混淆。
+ *       单位：scan_interval/scan_window/min_interval/max_interval 均为 125us（1 slot），
+ *       timeout 为 10ms。取值范围见各字段注释。
+ *       关键约束 timeout 必须显著大于连接间隔（建议 >= 2 倍），否则一次丢包后
+ *       下一次调度机会到来前就被判失联，触发 0x07 连接超时断链。
+ *       当前 max_interval=200ms、timeout=500ms（2.5 倍），可容忍连续丢 1 个包。
+ */
+static errcode_t sle_set_default_connection_param(void)
+{
+    /* SLE 默认连接参数 */
+    sle_default_connect_param_t param = {0};
+
+    /* 是否打开链路过滤 0:不打开 1:打开 */
+    param.enable_filter_policy = 0;
+
+    /* 链路扫描带宽 SLE_SEEK_PHY_1M(1):1M SLE_SEEK_PHY_2M(2):2M */
+    param.initiate_phys = SLE_SEEK_PHY_1M;
+
+    /* 链路建立时是否进行G和T交互
+      SLE_ANNOUNCE_ROLE_T_CAN_NEGO(0):期望做T可协商
+      SLE_ANNOUNCE_ROLE_G_CAN_NEGO(1):期望做G可协商
+      SLE_ANNOUNCE_ROLE_T_NO_NEGO(2): 期望做T不可协商
+      SLE_ANNOUNCE_ROLE_G_NO_NEGO(3): 期望做G不可协商 */
+    param.gt_negotiate = SLE_ANNOUNCE_ROLE_G_CAN_NEGO;
+
+    /* 扫描对端设备的时间间隔，取值范围[0x0014, 0xFFFF]，单位：125us */
+    param.scan_interval = 400;
+
+    /* 扫描对端设备的时间窗口，取值范围[0x0014, scan_interval]，单位：125us */
+    param.scan_window = 20;
+
+    /* 链路最小调度时间间隔(2ms)，取值范围[0x0010, max_interval]，单位：125us */
+    param.min_interval = 0x0010;
+
+    /* 链路最大调度时间间隔(200ms)，取值范围[0x0010, 0x7D00]，单位：125us */
+    param.max_interval = 0x0640;
+
+    /* 链路超时时间(500ms)，取值范围[0x000A, 0x0C80]，单位：10ms */
+    param.timeout = 50;
+
+    errcode_t ret = sle_default_connection_param_set(&param);
+    if (ERRCODE_SLE_SUCCESS != ret) {
+        SLE_CLIENT_LOG("sle_default_connection_param_set failed, ret:0x%02X", ret);
+    }
+    return ret;
+}
+
+/**
+ * @brief 配置并启动 SLE 扫描（被动扫描 / 1M PHY / 100% 占空比）
+ * @return ERRCODE_SLE_SUCCESS 扫描已启动；否则为错误码
+ * @note 由 sle_enable_cb 在 SLE 使能成功后调用。配置与启动分两步，
+ *       两步的返回值都必须检查：sle_set_seek_param 对参数几乎不校验（任何值都返回成功），
+ *       非法值要到 sle_start_seek 才被拒绝，返回 0x80006004 (ERRCODE_SLE_FAIL)。
+ * @note seek_interval/seek_window 单位 125us（0.125ms），取值 [0x0014, 0xFFFF]，
+ *       隐藏约束 window <= interval。本例 100/100 = 12.5ms/12.5ms，100% 占空比连续扫描，
+ *       是官方全部 client 示例的标准值。本设备是网关（常供电）无需省电；
+ *       实测回调率由服务端广播量决定，扫描再激进也不会更快。
+ */
+static errcode_t sle_start_scan(void)
+{
+    sle_seek_param_t param = {0};
+
+    /* 本端用公共地址，官方示例全部如此 */
+    param.own_addr_type = SLE_ADDRESS_TYPE_PUBLIC;
+
+    /* 不去重：实测该开关不可靠（判重键疑似含 RSSI），client 示例也全为 0 */
+    param.filter_duplicates = 0;
+
+    /* 不过滤：白名单值 SLE_SEEK_FILTER_ALLOW_WLST 头文件标注预留，无示例使用 */
+    param.seek_filter_policy = SLE_SEEK_FILTER_ALLOW_ALL;
+
+    /* 仅 1M：实测多 PHY 组合(0x07)直接返回 0x80006004 失败 */
+    param.seek_phys = SLE_SEEK_PHY_1M;
+
+    /* 扫描类型。SLE_SEEK_PASSIVE(0)：被动扫描；SLE_SEEK_ACTIVE(1)：主动扫描 */
+    param.seek_type[0] = SLE_SEEK_PASSIVE;
+
+    /* 扫描间隔。取值范围[0x14, 0xFFFF]，单位125μs */
+    param.seek_interval[0] = 100; /* 100 * 0.125ms = 12.5ms */
+
+    /* 扫描窗口。取值范围[0x14, 0xFFFF]，单位125μs */
+    param.seek_window[0] = 100; /* 100 * 0.125ms = 12.5ms */
+
+    errcode_t ret = sle_set_seek_param(&param);
+    if (ERRCODE_SLE_SUCCESS != ret) {
+        SLE_CLIENT_LOG("sle_set_seek_param failed, ret:0x%02X", ret);
+        return ret;
+    }
+
+    ret = sle_start_seek();
+    if (ERRCODE_SLE_SUCCESS != ret) {
+        SLE_CLIENT_LOG("sle_start_seek failed, ret:0x%02X", ret);
+    }
+    return ret;
+}
+
+/**
+ * @brief SLE 使能完成回调，注册在 g_seek_cbk.sle_enable_cb，由协议栈在 enable_sle() 完成后调用
+ * @param status SLE 使能结果，ERRCODE_SLE_SUCCESS 表示成功
+ * @note 本回调运行于 SLE service 线程，不能阻塞或长时间等待；此处仅做两步轻量配置：
+ *       先设置建链用的默认连接参数，成功后再启动发现设备阶段的扫描。
+ *       使能失败时只打日志，不继续后续初始化。
+ */
 static void sle_enable_cb(errcode_t status)
 {
     switch (status) {
-        case ERRCODE_SLE_SUCCESS:
-            SLE_CLIENT_LOG("sle_enable_cb status:0x%02X, enable success", status);
-            break;
+        case ERRCODE_SLE_SUCCESS: {
+            if (ERRCODE_SLE_SUCCESS != sle_set_default_connection_param()) {
+                SLE_CLIENT_LOG("sle_set_default_connection_param failed");
+                return;
+            }
+            sle_start_scan();
+        } break;
         default:
             SLE_CLIENT_LOG("sle_enable_cb status:0x%02X, enable failed", status);
             break;
