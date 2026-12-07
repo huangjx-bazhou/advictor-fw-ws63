@@ -13,6 +13,11 @@ static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t g_connect_cbk = {0};
 static ssapc_callbacks_t g_ssapc_cbk = {0};
 
+/** SSAP 客户端 ID：SLE 使能成功后由 ssapc_register_client 分配，
+ *  后续所有 ssapc_xxx_req（exchange/write/read）都用它作为客户端标识 */
+static sle_uuid_t g_client_uuid = {0};
+static uint8_t g_client_id = 0;
+
 /** 最大连接数量 */
 #define SLE_MAX_CONNECT_NUM 64
 
@@ -130,24 +135,40 @@ static errcode_t sle_start_scan(void)
 /**
  * @brief SLE 使能完成回调，注册在 g_seek_cbk.sle_enable_cb，由协议栈在 enable_sle() 完成后调用
  * @param status SLE 使能结果，ERRCODE_SLE_SUCCESS 表示成功
- * @note 本回调运行于 SLE service 线程，不能阻塞或长时间等待；此处仅做两步轻量配置：
- *       先设置建链用的默认连接参数，成功后再启动发现设备阶段的扫描。
- *       使能失败时只打日志，不继续后续初始化。
+ * @note 本回调运行于 SLE service 线程，不能阻塞或长时间等待。
+ *       初始化按序做三件事，任一步失败就打日志并 return，不继续后续步骤：
+ *       1) sle_set_default_connection_param：设置建链阶段的默认连接参数（建链前必须完成）；
+ *       2) ssapc_register_client：注册 SSAP 客户端并取得 g_client_id，必须在扫描/连接之前完成，
+ *          后续 ssapc_exchange_info_req 等所有 SSAP 请求都用它作为客户端标识；
+ *       3) sle_start_scan：启动发现设备阶段的扫描，开始主动发现服务端。
+ *       三步都轻量（纯配置/注册），不含阻塞操作；设备在 SLE service 线程回调中不可睡眠。
  */
 static void sle_enable_cb(errcode_t status)
 {
-    switch (status) {
-        case ERRCODE_SLE_SUCCESS: {
-            if (ERRCODE_SLE_SUCCESS != sle_set_default_connection_param()) {
-                SLE_CLIENT_LOG("sle_set_default_connection_param failed");
-                return;
-            }
-            sle_start_scan();
-        } break;
-        default:
-            SLE_CLIENT_LOG("sle_enable_cb status:0x%02X, enable failed", status);
-            break;
+    /* 检查SLE使能结果 */
+    if (ERRCODE_SLE_SUCCESS != status) {
+        SLE_CLIENT_LOG("sle_enable_cb status:0x%02X, enable failed", status);
+        return;
     }
+
+    /* 设置默认连接参数 */
+    errcode_t ret = sle_set_default_connection_param();
+    if (ERRCODE_SLE_SUCCESS != ret) {
+        SLE_CLIENT_LOG("sle_set_default_connection_param failed, ret:0x%02X", ret);
+        return;
+    }
+
+    /* 扫描/连接之前注册 SSAP 客户端，取得 client_id（多连接场景必需） */
+    ret = ssapc_register_client(&g_client_uuid, &g_client_id);
+    if (ERRCODE_SLE_SUCCESS != ret) {
+        SLE_CLIENT_LOG("ssapc_register_client failed, ret:0x%02X", ret);
+        return;
+    }
+
+    SLE_CLIENT_LOG("ssapc_register_client ok, client_id=%u", (unsigned int)g_client_id);
+
+    /* 开始扫描 */
+    sle_start_scan();
 }
 
 static void sle_disable_cb(errcode_t status)
@@ -261,6 +282,10 @@ static void sle_auth_complete_cb(uint16_t conn_id,
                    (unsigned int)conn_id, (unsigned int)addr->type, (unsigned int)addr->addr[0],
                    (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
                    (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (unsigned int)status);
+    if (ERRCODE_SLE_SUCCESS != status) {
+        sle_remove_paired_remote_device(addr);
+    }
+
     if (NULL == evt) {
         SLE_CLIENT_LOG("sle_auth_complete_cb: evt=NULL");
         return;
@@ -288,6 +313,16 @@ static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errco
                    (unsigned int)conn_id, (unsigned int)addr->type, (unsigned int)addr->addr[0],
                    (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
                    (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (unsigned int)status);
+
+    if (ERRCODE_SLE_SUCCESS != status) {
+        sle_remove_paired_remote_device(addr);
+        return;
+    }
+
+    ssap_exchange_info_t info = {0};
+    info.mtu_size = 1500;
+    info.version = 1;
+    ssapc_exchange_info_req(g_client_id, conn_id, &info);
 }
 
 static void sle_read_rssi_cb(uint16_t conn_id, int8_t rssi, errcode_t status)
@@ -383,10 +418,9 @@ static void ssapc_write_cfm_cb(uint8_t client_id,
 
 static void ssapc_exchange_info_cb(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_t *param, errcode_t status)
 {
-    unused(client_id);
-    unused(conn_id);
-    unused(param);
-    unused(status);
+    SLE_CLIENT_LOG("ssapc_exchange_info_cb: client_id=%u, conn_id=%u, mtu_size=%u, version=%u, status=0x%02X",
+                   (unsigned int)client_id, (unsigned int)conn_id, (unsigned int)param->mtu_size,
+                   (unsigned int)param->version, (unsigned int)status);
 }
 
 static void ssapc_notification_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data, errcode_t status)
