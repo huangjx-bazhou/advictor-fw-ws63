@@ -1,5 +1,6 @@
 #include <app_init.h>
 #include <common_def.h>
+#include <securec.h>
 #include <sle_connection_manager.h>
 #include <sle_device_discovery.h>
 #include <sle_errcode.h>
@@ -11,6 +12,20 @@
 static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t g_connect_cbk = {0};
 static ssapc_callbacks_t g_ssapc_cbk = {0};
+
+/** 最大连接数量 */
+#define SLE_MAX_CONNECT_NUM 64
+
+/** 服务端设备信息 */
+typedef struct sle_remote_info {
+    sle_addr_t addr;
+} sle_remote_info_t;
+
+/** 服务端设备信息数组 */
+static sle_remote_info_t g_remote_info[SLE_MAX_CONNECT_NUM] = {0};
+
+/** 服务端数量 */
+static uint16_t g_remote_count = 0;
 
 /**
  * @brief 设置 SLE 默认连接参数，在发起连接前由 sle_enable_cb 调用
@@ -148,12 +163,44 @@ static void sle_start_seek_cb(errcode_t status)
 static void sle_seek_disable_cb(errcode_t status)
 {
     SLE_CLIENT_LOG("sle_seek_disable_cb status:0x%02X", status);
+    if (ERRCODE_SLE_SUCCESS == status) {
+        sle_connect_remote_device(&g_remote_info[g_remote_count].addr);
+    }
 }
 
 static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
 {
-    unused(seek_result_data);
-    SLE_CLIENT_LOG("sle_seek_result_cb");
+    if (NULL == seek_result_data) {
+        SLE_CLIENT_LOG("sle_seek_result_cb: result is NULL");
+        return;
+    }
+
+    SLE_CLIENT_LOG("seek result: event_type=0x%02X, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X",
+                   (unsigned int)seek_result_data->event_type, (unsigned int)seek_result_data->addr.type,
+                   (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                   (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                   (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5]);
+    SLE_CLIENT_LOG(
+        "direct_addr_type=%u, direct_addr=%02X:%02X:%02X:%02X:%02X:%02X, rssi=%d dBm, "
+        "data_status=0x%02X, data_length=%u",
+        (unsigned int)seek_result_data->direct_addr.type, (unsigned int)seek_result_data->direct_addr.addr[0],
+        (unsigned int)seek_result_data->direct_addr.addr[1], (unsigned int)seek_result_data->direct_addr.addr[2],
+        (unsigned int)seek_result_data->direct_addr.addr[3], (unsigned int)seek_result_data->direct_addr.addr[4],
+        (unsigned int)seek_result_data->direct_addr.addr[5], (int)(int8_t)seek_result_data->rssi,
+        (unsigned int)seek_result_data->data_status, (unsigned int)seek_result_data->data_length);
+
+    if ((seek_result_data->data_length > 0) && (seek_result_data->data != NULL)) {
+        osal_printk("[sle client] data:");
+        for (uint8_t i = 0; i < seek_result_data->data_length; i++) {
+            osal_printk(" %02X", (unsigned int)seek_result_data->data[i]);
+        }
+        osal_printk("\r\n");
+    } else if (seek_result_data->data_length > 0) {
+        SLE_CLIENT_LOG("seek result data is NULL, length=%u", (unsigned int)seek_result_data->data_length);
+    }
+
+    memcpy_s(&g_remote_info[g_remote_count].addr, sizeof(sle_addr_t), &seek_result_data->addr, sizeof(sle_addr_t));
+    sle_stop_seek();
 }
 
 static void sle_connect_state_changed_cb(uint16_t conn_id,
@@ -162,11 +209,29 @@ static void sle_connect_state_changed_cb(uint16_t conn_id,
                                          sle_pair_state_t pair_state,
                                          sle_disc_reason_t disc_reason)
 {
-    unused(conn_id);
-    unused(addr);
-    unused(conn_state);
-    unused(pair_state);
-    unused(disc_reason);
+
+    SLE_CLIENT_LOG(
+        "conn state changed: conn_id=%u, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, "
+        "conn_state=0x%02X, pair_state=0x%02X, disc_reason=0x%02X",
+        (unsigned int)conn_id, (unsigned int)addr->type, (unsigned int)addr->addr[0], (unsigned int)addr->addr[1],
+        (unsigned int)addr->addr[2], (unsigned int)addr->addr[3], (unsigned int)addr->addr[4],
+        (unsigned int)addr->addr[5], (unsigned int)conn_state, (unsigned int)pair_state, (unsigned int)disc_reason);
+
+    switch (conn_state) {
+        case SLE_ACB_STATE_CONNECTED:
+            if (SLE_PAIR_NONE == pair_state) {
+                sle_pair_remote_device(addr);
+            }
+            break;
+        case SLE_ACB_STATE_DISCONNECTED:
+            /* code */
+            break;
+        default:
+            break;
+    }
+
+    /* 重启扫描 */
+    sle_start_seek();
 }
 
 static void sle_connect_param_update_req_cb(uint16_t conn_id,
@@ -192,17 +257,37 @@ static void sle_auth_complete_cb(uint16_t conn_id,
                                  errcode_t status,
                                  const sle_auth_info_evt_t *evt)
 {
-    unused(conn_id);
-    unused(addr);
-    unused(status);
-    unused(evt);
+    SLE_CLIENT_LOG("sle_auth_complete_cb: conn_id=%u, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, status=0x%02X",
+                   (unsigned int)conn_id, (unsigned int)addr->type, (unsigned int)addr->addr[0],
+                   (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
+                   (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (unsigned int)status);
+    if (NULL == evt) {
+        SLE_CLIENT_LOG("sle_auth_complete_cb: evt=NULL");
+        return;
+    }
+
+    SLE_CLIENT_LOG(
+        "sle_auth_complete_cb evt: link_key=%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X:"
+        "%02X:%02X:%02X:%02X:%02X:%02X:%02X:%02X",
+        (unsigned int)evt->link_key[0], (unsigned int)evt->link_key[1], (unsigned int)evt->link_key[2],
+        (unsigned int)evt->link_key[3], (unsigned int)evt->link_key[4], (unsigned int)evt->link_key[5],
+        (unsigned int)evt->link_key[6], (unsigned int)evt->link_key[7], (unsigned int)evt->link_key[8],
+        (unsigned int)evt->link_key[9], (unsigned int)evt->link_key[10], (unsigned int)evt->link_key[11],
+        (unsigned int)evt->link_key[12], (unsigned int)evt->link_key[13], (unsigned int)evt->link_key[14],
+        (unsigned int)evt->link_key[15]);
+    SLE_CLIENT_LOG(
+        "sle_auth_complete_cb evt: crypto_algo=0x%02X, key_deriv_algo=0x%02X, "
+        "integr_chk_ind=0x%02X, is_bond=0x%02X",
+        (unsigned int)evt->crypto_algo, (unsigned int)evt->key_deriv_algo, (unsigned int)evt->integr_chk_ind,
+        (unsigned int)evt->is_bond);
 }
 
 static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
-    unused(conn_id);
-    unused(addr);
-    unused(status);
+    SLE_CLIENT_LOG("sle_pair_complete_cb: conn_id=%u, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, status=0x%02X",
+                   (unsigned int)conn_id, (unsigned int)addr->type, (unsigned int)addr->addr[0],
+                   (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
+                   (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (unsigned int)status);
 }
 
 static void sle_read_rssi_cb(uint16_t conn_id, int8_t rssi, errcode_t status)
