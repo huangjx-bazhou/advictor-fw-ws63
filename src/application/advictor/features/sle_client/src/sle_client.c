@@ -395,8 +395,114 @@ static void sle_start_seek_cb(errcode_t status)
 static void sle_seek_disable_cb(errcode_t status)
 {
     SLE_CLIENT_LOG("sle_seek_disable_cb status:0x%02X", status);
-    if (ERRCODE_SLE_SUCCESS == status) {
-        sle_connect_remote_device(&g_remote_info[g_remote_count].addr);
+}
+
+/**
+ * @brief 解析 0xFF 厂商自定义段（它的 value 又是一层 TLV），把厂商代码和芯片类型写进 ctx
+ * @param ctx 目标设备上下文
+ * @param data 0xFF 段的 value 起始地址，即外层 TLV 的 value 指针
+ * @param len 该 value 的字节数，即外层 TLV 的 L
+ * @note 内层格式与外层一致：[类型][长度][值...]，长度只算值的字节数，遍历时逐步防越界。
+ *       认两种字段：
+ *       - SLE_MFG_DATA_TYPE_VENDOR_CODE(0x01) 厂商代码：约定只有 1 字节，取值的首字节写入
+ *         ctx->vendor_code（L 大于 1 也只取首字节，多余字节忽略）；
+ *       - SLE_MFG_DATA_TYPE_CHIP_TYPE(0x02) 芯片类型：取首字节作为 chip_type_t 编号，
+ *         且 <= WS63E 才接受。
+ *       两种字段顺序不固定，所以整段都要遍历完，不能命中一个就提前返回；
+ *       但每种字段只取第一次出现的值，重复出现以先到的为准。
+ *       任意一步越界就停止，不影响已经解析出的结果。
+ */
+static void sle_parse_manufacturer_data(conn_ctx_t *ctx, const uint8_t *data, uint8_t len)
+{
+    uint8_t idx = 0;
+    while (idx + 2 <= len) {
+        uint8_t type = data[idx];
+        uint8_t field_len = data[idx + 1];
+        uint16_t next = idx + 2 + field_len;
+        if (next > len) {
+            break; /* 值长度越界，停止解析 */
+        }
+
+        if (field_len >= 1) {
+            uint8_t code = data[idx + 2]; /* 两种字段都只取首字节 */
+            if (SLE_MFG_DATA_TYPE_VENDOR_CODE == type) {
+                ctx->vendor_code = code; /* 厂商代码约定 1 字节 */
+            } else if (SLE_MFG_DATA_TYPE_CHIP_TYPE == type && code <= WS63E) {
+                ctx->type = (chip_type_t)code;
+            }
+        }
+
+        idx = (uint8_t)next;
+    }
+}
+
+/**
+ * @brief 解析广播（announce）数据，把芯片类型、设备名等写进该设备的连接上下文
+ * @param ctx 目标设备上下文，由 conn_alloc_by_addr 预分配；为 NULL 时直接返回
+ * @param data 广播数据起始地址，取自 seek_result_data->data
+ * @param len 广播数据长度，取自 seek_result_data->data_length
+ * @note 格式是 TLV：每段为 [类型][长度][值...]，长度只算"值"的字节数，整段占 2+长度 个字节。
+ *       依据是 SDK 示例 sle_speed_server 源码里的结构说明（唯一按规范写的一个）：
+ *         src/application/samples/bt/sle/sle_speed_server/src/sle_speed_server_adv.c
+ *         | AD Type(1) | Length(1) | AD Data(n) |
+ *       同文件的 g_sle_announce_data / g_sle_scan_rsp_data 就是照这个硬编码的，可当标准样本：
+ *         announce : 01 01 01 05 02 0B 06
+ *                    → (T=01 发现等级, L=01, V=01)  (T=05 16bit UUID 列表, L=02, V=0B 06)
+ *         scan rsp : 0C 01 14 | 0B 10 "sle_speed_server"
+ *                    → (T=0C 发射功率, L=01, V=14)  (T=0B 设备名, L=10, V=16 字节名字)
+ *       ⚠ 其他示例别当参照：sle_uart / sle_hello / sle_sensor_report / sle_device_config /
+ *         sle_fragmentation / sle_rssi_ranging / sle_phy_mcs_switch 这些的结构体字段顺序写成了
+ *         {length,type,value}，且 .length 取 sizeof(struct)-1（把类型字节也算进长度），
+ *         实际吐出的是 [长度][类型][值] 且长度多 1，与该规范不符；
+ *         bearpi h2821e 那批顺序换成了 {type,length,value}，但长度同样多 1。
+ *         客户端只按上面的规范解析，遇到这种包会段错位但不会越界，属于对端示例的 bug。
+ *       长度 0 表示该段只有类型没有值，照常前进 2 字节即可，不能当作结束标志。
+ *       0xFF 厂商段的 value 是嵌套的一层 TLV（0x01=厂商代码、0x02=芯片类型），
+ *       交给 sle_parse_manufacturer_data 解析，别在这里把它当普通字节流。
+ *       设备名来自 0x0B/0x0A 段，超长截断到 ctx->name 缓冲区内。
+ *       认不出的类型直接跳过，所以本函数对"少字段/多字段"的广播都安全。
+ *       必须在连接前调用：广播数据只有扫描阶段拿得到，连接后不再上报。
+ */
+static void sle_parse_announce_data(conn_ctx_t *ctx, const uint8_t *data, uint8_t len)
+{
+    /* 没有上下文，或连一个 TLV 头（类型+长度）都放不下 */
+    if (NULL == ctx || NULL == data || len < 2) {
+        return;
+    }
+
+    uint8_t idx = 0;
+    while (idx + 2 <= len) {
+        uint8_t ad_type = data[idx];    /* T：字段类型 */
+        uint8_t ad_len = data[idx + 1]; /* L：后面"值"的字节数 */
+        uint16_t next = idx + 2 + ad_len;
+        if (next > len) {
+            break; /* 值长度越界，数据被截断，停止解析 */
+        }
+
+        const uint8_t *value = &data[idx + 2];
+
+        switch (ad_type) {
+            case SLE_ADV_DATA_TYPE_MANUFACTURER_SPECIFIC_DATA:
+                /* 厂商段的值是另一层 TLV，交给专用函数解析 */
+                sle_parse_manufacturer_data(ctx, value, ad_len);
+                break;
+
+            case SLE_ADV_DATA_TYPE_COMPLETE_LOCAL_NAME:
+            case SLE_ADV_DATA_TYPE_SHORTENED_LOCAL_NAME:
+                /* 设备名：先清空再拷，保证截断后不会残留上一次更长的名字 */
+                if (ad_len > 0) {
+                    const uint8_t name_max = sizeof(ctx->name) - 1; /* 31，留一个字节给结束符 */
+                    uint8_t copy_len = ad_len < name_max ? ad_len : name_max;
+                    memset_s(ctx->name, sizeof(ctx->name), 0, sizeof(ctx->name));
+                    memcpy_s(ctx->name, sizeof(ctx->name), value, copy_len);
+    }
+                break;
+
+            default:
+                break; /* 其它类型（发现等级、接入模式等）本工程暂不关心 */
+        }
+
+        idx = (uint8_t)next;
     }
 }
 
