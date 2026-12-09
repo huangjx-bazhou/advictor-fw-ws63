@@ -13,9 +13,12 @@ static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t g_connect_cbk = {0};
 static ssapc_callbacks_t g_ssapc_cbk = {0};
 
-/** SSAP 客户端 ID：SLE 使能成功后由 ssapc_register_client 分配，
- *  后续所有 ssapc_xxx_req（exchange/write/read）都用它作为客户端标识 */
+/** 应用 UUID：作为入参传给 ssapc_register_client，标识本客户端（多连接共用一个）。
+ *  当前全 0 也能注册成功；若后续要与服务端做 UUID 匹配，按协议填成约定值 */
 static sle_uuid_t g_client_uuid = {0};
+
+/** SSAP 客户端 ID：SLE 使能后由 ssapc_register_client 回填（出参），
+ *  后续 ssapc_exchange_info_req / write / read 都用它作为客户端标识 */
 static uint8_t g_client_id = 0;
 
 /** 最大连接数量 */
