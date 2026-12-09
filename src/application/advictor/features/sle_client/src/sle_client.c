@@ -21,19 +21,227 @@ static sle_uuid_t g_client_uuid = {0};
  *  后续 ssapc_exchange_info_req / write / read 都用它作为客户端标识 */
 static uint8_t g_client_id = 0;
 
-/** 最大连接数量 */
-#define SLE_MAX_CONNECT_NUM 64
+/**
+ * @brief SLE 广播数据类型，即广播 TLV 段里的 T（类型）字段
+ * @note 整段复制自 SDK 示例 sle_speed_server_adv.h ，不要在本文件另造一组宏；
+ *       sle_parse_announce_data 按这里的常量匹配段类型。
+ */
+typedef enum {
+    SLE_ADV_DATA_TYPE_DISCOVERY_LEVEL = 0x01,                         /*!< 发现等级 */
+    SLE_ADV_DATA_TYPE_ACCESS_MODE = 0x02,                             /*!< 接入层能力 */
+    SLE_ADV_DATA_TYPE_SERVICE_DATA_16BIT_UUID = 0x03,                 /*!< 标准服务数据信息 */
+    SLE_ADV_DATA_TYPE_SERVICE_DATA_128BIT_UUID = 0x04,                /*!< 自定义服务数据信息 */
+    SLE_ADV_DATA_TYPE_COMPLETE_LIST_OF_16BIT_SERVICE_UUIDS = 0x05,    /*!< 完整标准服务标识列表 */
+    SLE_ADV_DATA_TYPE_COMPLETE_LIST_OF_128BIT_SERVICE_UUIDS = 0x06,   /*!< 完整自定义服务标识列表 */
+    SLE_ADV_DATA_TYPE_INCOMPLETE_LIST_OF_16BIT_SERVICE_UUIDS = 0x07,  /*!< 部分标准服务标识列表 */
+    SLE_ADV_DATA_TYPE_INCOMPLETE_LIST_OF_128BIT_SERVICE_UUIDS = 0x08, /*!< 部分自定义服务标识列表 */
+    SLE_ADV_DATA_TYPE_SERVICE_STRUCTURE_HASH_VALUE = 0x09,            /*!< 服务结构散列值 */
+    SLE_ADV_DATA_TYPE_SHORTENED_LOCAL_NAME = 0x0A,                    /*!< 设备缩写本地名称 */
+    SLE_ADV_DATA_TYPE_COMPLETE_LOCAL_NAME = 0x0B,                     /*!< 设备完整本地名称 */
+    SLE_ADV_DATA_TYPE_TX_POWER_LEVEL = 0x0C,                          /*!< 广播发送功率 */
+    SLE_ADV_DATA_TYPE_SLB_COMMUNICATION_DOMAIN = 0x0D,                /*!< SLB通信域域名 */
+    SLE_ADV_DATA_TYPE_SLB_MEDIA_ACCESS_LAYER_ID = 0x0E,               /*!< SLB媒体接入层标识 */
+    SLE_ADV_DATA_TYPE_EXTENDED = 0xFE,                                /*!< 数据类型扩展 */
+    SLE_ADV_DATA_TYPE_MANUFACTURER_SPECIFIC_DATA = 0xFF               /*!< 厂商自定义信息 */
+} sle_adv_data_type;
 
-/** 服务端设备信息 */
-typedef struct sle_remote_info {
-    sle_addr_t addr;
-} sle_remote_info_t;
+/**
+ * @brief 厂商自定义数据（广播 0xFF 段）内部的 TLV 类型
+ * @note 0xFF 段的 value 本身又是一串 TLV，格式与外层广播相同：[类型][长度][值...]。
+ *       T=0x01 厂商代码（约定值只有 1 字节，写入 ctx->vendor_code），
+ *       T=0x02 芯片类型（值对应 chip_type_t 编号，写入 ctx->type）。
+ *       两种字段顺序不固定，解析时整段遍历。服务端新增字段往后追加类型值，
+ *       不要改动已有的 0x01 / 0x02。
+ */
+typedef enum {
+    SLE_MFG_DATA_TYPE_VENDOR_CODE = 0x01, /* 厂商代码，1 字节 */
+    SLE_MFG_DATA_TYPE_CHIP_TYPE = 0x02,   /* 芯片类型，值对应 chip_type_t 编号 */
+} sle_mfg_data_type_t;
 
-/** 服务端设备信息数组 */
-static sle_remote_info_t g_remote_info[SLE_MAX_CONNECT_NUM] = {0};
+/**
+ * @brief 对端芯片类型
+ * @note 编号来自广播厂商自定义数据（0xFF 段）内部 TLV 的芯片类型项（T=0x02）的值首字节，
+ *       解析见 sle_parse_manufacturer_data；不是 0xFF 段的第一个字节。
+ *       UNKNOWN=0 表示"没解析到或编号非法"，WS63E 是当前编号上界。
+ *       服务端广播里放的编号必须与本枚举一一对应，新增型号只能往后追加，
+ *       不要插在中间改动已有编号，否则旧设备会被识别成别的型号。
+ */
+typedef enum {
+    UNKNOWN,
+    BS20,
+    BS20C,
+    BS20H,
+    BS21,
+    BS21A,
+    BS21E,
+    BS22,
+    BS25,
+    BS26,
+    BS27A,
+    WS53,
+    WS63,
+    WS63E,
+} chip_type_t;
 
-/** 服务端数量 */
-static uint16_t g_remote_count = 0;
+/**
+ * @brief 连接槽位的状态机，同时兼作槽位占用判据
+ * @note 占用与否完全由本状态决定：只要不是 CONN_STATE_DISCONNECTED 就算占用，
+ *       conn_find_free_slot / conn_find_by_id / conn_find_by_addr 都按 conn_slot_in_use() 过滤。
+ *       CONN_STATE_DISCONNECTED 必须为 0：g_conn_table 是静态全 0 初始化的，
+ *       释放槽位用的 memset 清零也依赖 0 == 已断开，槽位才能立刻变成空闲。
+ *       正常流转：WILL_CONNECT（扫描预分配）→ CONNECTING（已发连接请求）→ CONNECTED（收到回调）
+ *       → WILL_DISCONNECT（准备断链）→ DISCONNECTING（已发断链请求）→ DISCONNECTED（回调到达、回收）。
+ *       当前工程没有主动断链路径，所以 WILL_DISCONNECT / DISCONNECTING 两个状态暂未用到，
+ *       仅定义备用；连接失败时直接从 WILL_CONNECT / CONNECTING 回到 DISCONNECTED。
+ */
+typedef enum {
+    CONN_STATE_DISCONNECTED = 0, /* 已断开：槽位空闲，可被重新分配 */
+    CONN_STATE_WILL_CONNECT,     /* 将要连接：扫描到设备、预分配槽位，即将发起连接 */
+    CONN_STATE_CONNECTING,       /* 正在连接：已调用 sle_connect_remote_device */
+    CONN_STATE_CONNECTED,        /* 已连接：收到 CONNECTED 回调，conn_id 有效 */
+    CONN_STATE_WILL_DISCONNECT,  /* 将要断开：准备调用 sle_disconnect_remote_device */
+    CONN_STATE_DISCONNECTING,    /* 正在断开：已发出断链请求，等待 DISCONNECTED 回调 */
+} conn_state_t;
+
+/**
+ * @brief 单台远端设备在连接表中的上下文，一个槽位对应一台设备
+ * @note 槽位生命周期：扫描回调按 addr 预分配（conn_state=WILL_CONNECT，conn_id=INVALID）
+ *       → 发起连接置 CONNECTING → CONNECTED 补真实 conn_id 并置 CONNECTED
+ *       → DISCONNECTED 回调 memset 清零（conn_state 归 0 即 DISCONNECTED）回收。
+ *       广播里的 type / name 只有扫描阶段可见，所以必须先存进上下文供连接后使用。
+ */
+typedef struct {
+    sle_addr_t addr;         /*!< 设备地址（地址类型 + 6 字节 MAC），比较时按整个结构比较 */
+    uint16_t conn_id;        /*!< 协议栈分配的连接句柄；未建链时为 CONN_ID_INVALID */
+    uint16_t ssap_handle;    /*!< 预留：SSAP 服务发现句柄，当前未使用 */
+    conn_state_t conn_state; /*!< 连接状态，兼作槽位占用判据（见 conn_slot_in_use） */
+    bool paired;             /*!< 是否已完成配对，由 pair_complete_cb 更新 */
+    chip_type_t type;        /*!< 芯片类型，由 0xFF 段内层 TLV 的 T=0x02 解析，未识别为 UNKNOWN */
+    uint8_t vendor_code;     /*!< 厂商代码，由 0xFF 段内层 TLV 的 T=0x01 解析，约定只有 1 字节 */
+    char name[32];           /*!< 广播设备名，来自 0x0A/0x0B 段，最多 31 字符 + 结束符 */
+} conn_ctx_t;
+
+/**
+ * @brief 判断槽位是否被占用
+ * @param ctx 设备上下文，允许为 NULL
+ * @return true 表示处于非"已断开"状态（占用）；false 表示空闲、可回收；ctx 为 NULL 时也返回 false
+ * @note 占用与否只由 conn_state 推导，不需要额外的布尔标志，避免两处状态不同步。
+ *       ctx 为 NULL 视为"无效/未占用"：查表时不会误命中，找空槽时也不会把无效槽位当占用。
+ */
+static bool conn_slot_in_use(const conn_ctx_t *ctx)
+{
+    if (NULL == ctx) {
+        return false;
+    }
+    return (ctx->conn_state != CONN_STATE_DISCONNECTED);
+}
+
+/** 本地连接表容量（槽位数），只限制本程序能同时跟踪的设备数，不是协议栈的连接数上限。
+ *  需要接更多设备时调大此值即可；表满时新扫到的设备会被丢弃，见 sle_seek_result_cb。 */
+#define MAX_CONN 8
+
+/** "扫描到、尚未建链"的占位 conn_id。
+ *  协议栈给真实连接分配的 conn_id 远小于该值，因此：
+ *  1) 预分配槽位不会被 conn_find_by_id() 误命中（若用 0，会和第一路连接撞上）；
+ *  2) DISCONNECTED 回调据此识别"没建起来就断"的预分配槽位并回收。 */
+#define CONN_ID_INVALID 0xFFFFU
+
+/** 全局连接表：静态分配 MAX_CONN 个槽位，conn_state 为 DISCONNECTED 即空闲。
+ *  全 0 初始化保证初始状态都是"已断开"；分配统一走 conn_alloc_by_addr（内含地址判重），
+ *  回收在连接失败分支和 DISCONNECTED 回调里清零（conn_state 归 0 即变为空闲）。 */
+static conn_ctx_t g_conn_table[MAX_CONN] = {0};
+
+/**
+ * @brief 在连接表中找一个空闲槽位（conn_state 为 DISCONNECTED）
+ * @return 空闲槽位下标 [0, MAX_CONN)；表满返回 -1
+ * @note 只看 conn_state，不看 conn_id。回收槽位必须把 conn_state 清回 DISCONNECTED
+ *       （当前实现是 memset 整个 ctx），否则槽位永不复用，最终表满导致新设备连不上。
+ *       一般由 conn_alloc_by_addr 调用，外部不要直接拿去登记设备——会绕过地址判重。
+ */
+static int conn_find_free_slot(void)
+{
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (!conn_slot_in_use(&g_conn_table[i])) {
+            return i;
+        }
+    }
+    return -1; /* 连接数已满 */
+}
+
+/**
+ * @brief 按连接句柄 conn_id 查找设备上下文
+ * @param conn_id 协议栈分配的连接句柄，来自连接状态 / SSAP 等回调
+ * @return 命中的槽位指针；未找到返回 NULL
+ * @note 只查占用槽位（conn_state != DISCONNECTED）；conn_id 为 CONN_ID_INVALID 的预分配槽位
+ *       永远不会被命中，连接建立前的回调要按地址用 conn_find_by_addr 定位。
+ *       conn_id 是连接期间识别设备最可靠的键，回调里优先用它，不要用"最后发现的地址"
+ *       之类的全局单例（多连接下会被覆盖）。
+ */
+static conn_ctx_t *conn_find_by_id(uint16_t conn_id)
+{
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (conn_slot_in_use(&g_conn_table[i]) && g_conn_table[i].conn_id == conn_id) {
+            return &g_conn_table[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief 按设备地址查找设备上下文
+ * @param addr 设备地址，来自扫描回调或连接回调
+ * @return 命中的槽位指针；未找到返回 NULL
+ * @note 只查占用槽位（conn_state != DISCONNECTED），比较整个 sle_addr_t（地址类型 + 6 字节 MAC），
+ *       不只是 MAC。用途：扫描时判重、CONNECTED 找回预分配槽位、DISCONNECTED 兜底定位。
+ *       限制：两台设备地址相同（如都未烧 MAC、默认全 0）时无法区分，只返回第一个匹配，
+ *       这种场景只能靠 conn_id 区分（见 conn_find_by_id）。
+ */
+static conn_ctx_t *conn_find_by_addr(const sle_addr_t *addr)
+{
+    for (int i = 0; i < MAX_CONN; i++) {
+        if (conn_slot_in_use(&g_conn_table[i]) && memcmp(&g_conn_table[i].addr, addr, sizeof(sle_addr_t)) == 0) {
+            return &g_conn_table[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief 按地址取得该设备在连接表中的唯一槽位：已登记则复用，未登记才新分配
+ * @param addr 设备地址，来自 seek_result_data->addr 或连接回调
+ * @return 该地址对应的槽位；仅当"未登记且表满"时返回 NULL
+ * @note 本函数自身保证"一个地址只占一个槽位"：先判重，命中直接返回，绝不再占新槽。
+ *       重复占槽会撑满连接表，且断开时只能回收其中一个，剩下的 conn_state 永远非
+ *       DISCONNECTED，成为释放不掉的僵尸槽位。⚠ 复用时不重置任何字段：该槽位可能正在
+ *       连接或已连接，重置 conn_id / conn_state 会打断现有连接，type / name / paired 也会丢失；
+ *       只有新建槽位才做初始化（conn_state = WILL_CONNECT）。
+ *       代价：连接失败/超时必须释放槽位，否则该地址被永久判为"已登记"而不再重连。
+ *       释放点：seek_result_cb 连接失败分支、DISCONNECTED 回调。
+ */
+static conn_ctx_t *conn_alloc_by_addr(const sle_addr_t *addr)
+{
+    /* 已登记 → 复用，不占新槽、不重置字段 */
+    conn_ctx_t *existing = conn_find_by_addr(addr);
+    if (NULL != existing) {
+        return existing;
+    }
+
+    int slot = conn_find_free_slot();
+    if (slot < 0) {
+        return NULL; /* 未登记且连接表已满 */
+    }
+
+    conn_ctx_t *ctx = &g_conn_table[slot];
+    memcpy_s(&ctx->addr, sizeof(sle_addr_t), addr, sizeof(sle_addr_t));
+    ctx->conn_id = CONN_ID_INVALID;            /* 占位：真实 conn_id 在 CONNECTED 回调里补 */
+    ctx->conn_state = CONN_STATE_WILL_CONNECT; /* 待发起连接，槽位自此置为占用 */
+    ctx->paired = false;
+    /* 广播解析字段先清空，避免槽位未走 memset 就被复用时残留上一台设备的数据 */
+    ctx->type = UNKNOWN;
+    ctx->vendor_code = 0;
+    memset_s(ctx->name, sizeof(ctx->name), 0, sizeof(ctx->name));
+    return ctx;
+}
 
 /**
  * @brief 设置 SLE 默认连接参数，在发起连接前由 sle_enable_cb 调用
