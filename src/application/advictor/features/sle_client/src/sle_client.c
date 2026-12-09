@@ -590,6 +590,19 @@ static void sle_connect_param_update_cb(uint16_t conn_id,
     unused(param);
 }
 
+/**
+ * @brief 认证完成回调，sle_pair_remote_device() 触发的配对流程中由协议栈回调
+ * @param conn_id 连接句柄
+ * @param addr 对端设备地址，认证失败时用它删除残留绑定
+ * @param status 认证结果，ERRCODE_SLE_SUCCESS 表示认证成功
+ * @param evt 认证事件，含本次协商出的 link_key、加密算法、is_bond（是否需要绑定）等
+ * @note 与 pair_complete_cb 是同一次 sle_pair_remote_device() 调用的两个结果回调，
+ *       本函数报认证阶段结果。SDK 文档明确"只有认证成功后才能把连接标记为安全可用"，
+ *       所以判断连接是否可信应以本回调的 status 为准，而不是 pair_complete_cb。
+ *       evt 指针由协议栈申请/释放，不可自行释放；回调运行于 SLE service 线程，不能阻塞。
+ *       实际触发场景：CONNECTED 分支只有 WS63 服务端会发起配对，故本回调只对 WS63 触发；
+ *       BS21E 等其它芯片不配对，不会有本回调。
+ */
 static void sle_auth_complete_cb(uint16_t conn_id,
                                  const sle_addr_t *addr,
                                  errcode_t status,
