@@ -493,7 +493,7 @@ static void sle_parse_announce_data(conn_ctx_t *ctx, const uint8_t *data, uint8_
                     uint8_t copy_len = ad_len < name_max ? ad_len : name_max;
                     memset_s(ctx->name, sizeof(ctx->name), 0, sizeof(ctx->name));
                     memcpy_s(ctx->name, sizeof(ctx->name), value, copy_len);
-    }
+                }
                 break;
 
             default:
@@ -504,6 +504,14 @@ static void sle_parse_announce_data(conn_ctx_t *ctx, const uint8_t *data, uint8_
     }
 }
 
+/**
+ * @brief 扫描结果回调，注册在 g_seek_cbk.seek_result_cb，每收到一包广播/扫描响应调用一次
+ * @param seek_result_data 扫描结果：对端地址、RSSI、广播数据等
+ * @note 运行于 SLE service 线程，不能阻塞；本函数内不做任何重活，只解析+发连接请求。
+ *       处理顺序：打印 → 判重（已登记的直接跳过）→ 预分配槽位 → 解析广播写入槽位 → 发起连接。
+ *       槽位在扫描阶段就分配，是因为广播数据只在这里拿得到；CONNECTED 回调只负责补 conn_id。
+ *       "有多少连多少"：不设连接数量上限，只受连接表 MAX_CONN 约束，表满则丢弃新设备。
+ */
 static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
 {
     if (NULL == seek_result_data) {
@@ -535,17 +543,85 @@ static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
         SLE_CLIENT_LOG("seek result data is NULL, length=%u", (unsigned int)seek_result_data->data_length);
     }
 
-    memcpy_s(&g_remote_info[g_remote_count].addr, sizeof(sle_addr_t), &seek_result_data->addr, sizeof(sle_addr_t));
-    sle_stop_seek();
+    /* 已登记的设备（正在连接或已连接）不再重复处理：同一设备每秒会被上报多次。
+     * 这里判重的目的是"不重复发起连接"，与 conn_alloc_by_addr 内部那道判重不同——
+     * 后者是保证"一个地址只占一个槽位"的数据结构兜底，两者都要有。 */
+    conn_ctx_t *existing = conn_find_by_addr(&seek_result_data->addr);
+    if (NULL != existing) {
+        SLE_CLIENT_LOG("device %02X:%02X:%02X:%02X:%02X:%02X already known, conn_id=%u(65535=connecting), skip\r\n",
+                       (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                       (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                       (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
+                       (unsigned int)existing->conn_id);
+        return;
+    }
+
+    /* 提前占槽位；连接成功后由 CONNECTED 回调补 conn_id */
+    conn_ctx_t *ctx = conn_alloc_by_addr(&seek_result_data->addr);
+    if (NULL == ctx) {
+        /* 连接表满了，无法登记新设备，直接丢弃该广播 */
+        SLE_CLIENT_LOG("connection table full, drop %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+                       (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                       (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                       (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5]);
+        return;
+    }
+
+    /* 广播数据只有扫描阶段能拿到，连接后不再上报，所以在这里就解析并写入该设备的上下文 */
+    sle_parse_announce_data(ctx, seek_result_data->data, seek_result_data->data_length);
+
+    SLE_CLIENT_LOG("found %02X:%02X:%02X:%02X:%02X:%02X, type=%d, name=%s, connecting\r\n",
+                   (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                   (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                   (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
+                   (int)ctx->type, ctx->name);
+
+    /* 先删除旧配对记录 再连接（避免两端 link_key 不一致导致 0x8000600D / 0x1B 断链循环） */
+    sle_remove_paired_remote_device(&ctx->addr);
+    errcode_t ret = sle_connect_remote_device(&ctx->addr);
+    if (ERRCODE_SLE_SUCCESS == ret) {
+        ctx->conn_state = CONN_STATE_CONNECTING; /* 连接请求已发出，等 CONNECTED 回调 */
+    } else {
+        /* 发起连接就失败：释放本次新建的槽位，否则该地址一直被判为"已登记"，
+         * 后续再扫到只会 skip，永远不会重试连接。
+         * 只清 conn_id 仍为占位值的槽位——conn_alloc_by_addr 也可能返回复用的已有槽位，
+         * 那是正在连接/已连接的设备，不能因为一次重复发起失败就把它的上下文清掉。 */
+        SLE_CLIENT_LOG("connect to %02X:%02X:%02X:%02X:%02X:%02X failed, ret=0x%x\r\n",
+                       (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                       (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                       (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
+                       (unsigned int)ret);
+        if (CONN_ID_INVALID == ctx->conn_id) {
+            memset_s(ctx, sizeof(conn_ctx_t), 0, sizeof(conn_ctx_t)); /* conn_state 归 0 = 已断开，槽位回收 */
+        }
+    }
 }
 
+/**
+ * @brief 连接状态变化回调，协议栈在连接建立/断开时异步回调
+ * @param conn_id 连接句柄，由协议栈分配；连接未真正建立前的失败回调里可能不是有效值
+ * @param addr 对端设备地址（type + 6 字节 MAC）
+ * @param conn_state 连接状态，见 sle_acb_state_t（本工程只处理 CONNECTED / DISCONNECTED）
+ * @param pair_state 当前配对状态，见 sle_pair_state_t；CONNECTED 时为 SLE_PAIR_NONE 才需要发起配对
+ * @param disc_reason 断链原因，见 sle_disc_reason_t（0x10 远端断、0x11 本端断等）
+ * @note CONNECTED 分支：
+ *       1) conn_alloc_by_addr 按 addr 取/建槽位（复用扫描阶段预分配的，保留已解析的 type/name），
+ *          补上真实 conn_id、置 CONN_STATE_CONNECTED；表满则断开拒绝。
+ *       2) 仅当 pair_state == SLE_PAIR_NONE 时才决定后续：WS63 走配对（MTU 交换放在
+ *          pair_complete_cb 成功后），其它芯片直接发 MTU 交换，不配对。
+ *       ⚠ 隐患：conn_alloc_by_addr 按 addr 判重，若两台设备地址相同（如都未烧 MAC、全 0），
+ *         会复用同一槽位并覆盖 conn_id，使先建立的那条连接失去上下文。这是地址判重的固有局限。
+ *       DISCONNECTED 分支：优先按 conn_id 找回槽位（已建链的正常路径）；找不到时退化为按 addr 找
+ *       "conn_id 仍为占位值"的待连接槽位（连接没建成就失败的情形），只清这种槽位，避免误清
+ *       一条已建立但 conn_id 暂不匹配的连接。找到后 memset 清零，conn_state 归 0 即回到空闲。
+ *       回调运行于 SLE service 线程，不能阻塞或长时间等待。
+ */
 static void sle_connect_state_changed_cb(uint16_t conn_id,
                                          const sle_addr_t *addr,
                                          sle_acb_state_t conn_state,
                                          sle_pair_state_t pair_state,
                                          sle_disc_reason_t disc_reason)
 {
-
     SLE_CLIENT_LOG(
         "conn state changed: conn_id=%u, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, "
         "conn_state=0x%02X, pair_state=0x%02X, disc_reason=0x%02X",
@@ -553,21 +629,64 @@ static void sle_connect_state_changed_cb(uint16_t conn_id,
         (unsigned int)addr->addr[2], (unsigned int)addr->addr[3], (unsigned int)addr->addr[4],
         (unsigned int)addr->addr[5], (unsigned int)conn_state, (unsigned int)pair_state, (unsigned int)disc_reason);
 
+    conn_ctx_t *ctx = NULL;
+
     switch (conn_state) {
-        case SLE_ACB_STATE_CONNECTED:
-            if (SLE_PAIR_NONE == pair_state) {
-                sle_pair_remote_device(addr);
+        case SLE_ACB_STATE_CONNECTED: {
+            /* conn_alloc_by_addr 内部按 addr 判重：扫描阶段预分配的槽位直接复用（保留
+             * 已解析的 type / name），只补 conn_id；非扫描路径发起的连接才现场占新槽。
+             * 表满则拒绝，否则这条连接在本地没有上下文，后续断开时无从回收。 */
+            bool pre_alloc = (NULL != conn_find_by_addr(addr));
+            ctx = conn_alloc_by_addr(addr);
+            if (NULL == ctx) {
+                SLE_CLIENT_LOG("connection table full, reject new connection");
+                sle_disconnect_remote_device(addr);
+                return;
             }
-            break;
+            ctx->conn_id = conn_id;
+            ctx->conn_state = CONN_STATE_CONNECTED; /* 连接建立完成 */
+            SLE_CLIENT_LOG("conn_id=%u connected%s, addr=%02X:%02X:%02X:%02X:%02X:%02X, type=%d", (unsigned int)conn_id,
+                           pre_alloc ? "" : " (no pre-allocated slot)", (unsigned int)addr->addr[0],
+                           (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
+                           (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (int)ctx->type);
+
+            if (SLE_PAIR_NONE == pair_state) {
+                if (WS63 == ctx->type) {
+                    /* WS63 服务端：先配对，MTU 交换放到 pair_complete_cb 里做（配对成功后才发） */
+                    sle_pair_remote_device(addr);
+                } else {
+                    /* 其它芯片（BS21E 等）：不配对，直接发起 MTU 交换。
+                     * UNKNOWN 也走这里——广播里没解析出类型时不能让连接卡住 */
+                    ssap_exchange_info_t info = {0};
+                    info.mtu_size = 1500;
+                    info.version = 1;
+                    ssapc_exchange_info_req(g_client_id, conn_id, &info);
+                }
+            }
+        } break;
         case SLE_ACB_STATE_DISCONNECTED:
-            /* code */
+            /* 优先按 conn_id 找槽位（已建立过连接的正常路径） */
+            ctx = conn_find_by_id(conn_id);
+            if (NULL == ctx) {
+                /* 连接还没建起来就失败时，可能拿不到有效 conn_id，退化为按地址找"待连接"槽位。
+                 * 只释放 conn_id 仍为占位值的槽位，避免误清一条已建立的连接 */
+                ctx = conn_find_by_addr(addr);
+                if (NULL != ctx && CONN_ID_INVALID != ctx->conn_id) {
+                    ctx = NULL;
+                }
+            }
+            if (NULL != ctx) {
+                SLE_CLIENT_LOG("conn_id=%u disconnected, disc_reason=%d, addr=%02X:%02X:%02X:%02X:%02X:%02X",
+                               (unsigned int)conn_id, (int)disc_reason, (unsigned int)addr->addr[0],
+                               (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
+                               (unsigned int)addr->addr[4], (unsigned int)addr->addr[5]);
+                /* conn_state 归 0 = CONN_STATE_DISCONNECTED，槽位回到空闲可被重新分配 */
+                memset_s(ctx, sizeof(conn_ctx_t), 0, sizeof(conn_ctx_t));
+            }
             break;
         default:
             break;
     }
-
-    /* 重启扫描 */
-    sle_start_seek();
 }
 
 static void sle_connect_param_update_req_cb(uint16_t conn_id,
