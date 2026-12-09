@@ -624,6 +624,24 @@ static void sle_auth_complete_cb(uint16_t conn_id,
         (unsigned int)evt->is_bond);
 }
 
+/**
+ * @brief 配对完成回调，由 sle_pair_remote_device() 发起配对后，协议栈在配对流程结束时异步回调
+ * @param conn_id 连接句柄，用于在连接表（g_conn_table）中定位是本机哪一路连接完成的配对
+ * @param addr 对端设备地址（type + 6 字节 MAC），配对失败时用它删除残留绑定
+ * @param status 配对结果，ERRCODE_SLE_SUCCESS(0) 为成功；0x8000600D 表示两端 link_key 不一致
+ * @note 触发关系：调用一次 sle_pair_remote_device() 后，协议栈内部完成配对与认证两个阶段，
+ *       分别回调 pair_complete_cb（本函数，报配对阶段结果）和 auth_complete_cb（报认证阶段结果，
+ *       并带 link_key / is_bond）。两者都由同一次配对请求触发，不是各自独立的两条链路。
+ *       SDK 文档 docs/zh-CN/samples/connectivity/sle/security/just-works-pairing.md 明确：
+ *       "双方通过认证完成回调判断结果，只有认证成功后才能把连接标记为安全可用"。
+ *       所以真正判断"是否安全可用"要看 auth_complete_cb 的结果，本回调只能反映配对阶段。
+ *       回调运行于 SLE service 线程，不能阻塞或长时间等待。
+ *       失败时删除配对是为了清掉"半成品"绑定：若一端写入了 link_key、另一端没写成，
+ *       下次连接会因 key 不一致反复报 0x8000600D → 0x1B 配对失败断链。
+ *       实际触发场景：CONNECTED 分支按 ctx->type 判定，只有 WS63 才调 sle_pair_remote_device()，
+ *       所以本回调只对 WS63 服务端触发；其它芯片（BS21E 等）不配对、直接在 CONNECTED 分支发
+ *       MTU 交换，不会走到这里。也就是下面的 MTU 交换只服务 WS63 这一路，成功后才发。
+ */
 static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
     SLE_CLIENT_LOG("sle_pair_complete_cb: conn_id=%u, addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, status=0x%02X",
@@ -631,6 +649,7 @@ static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errco
                    (unsigned int)addr->addr[1], (unsigned int)addr->addr[2], (unsigned int)addr->addr[3],
                    (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (unsigned int)status);
 
+    /* 配对失败：删掉可能残留的绑定信息，避免下次连接因 link_key 不一致而反复断链，本次不再做任何事 */
     if (ERRCODE_SLE_SUCCESS != status) {
         sle_remove_paired_remote_device(addr);
         return;
@@ -639,7 +658,29 @@ static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errco
     ssap_exchange_info_t info = {0};
     info.mtu_size = 1500;
     info.version = 1;
+
+    /* 发起 MTU 交换（异步，结果不回调到本函数），最终生效的是两端都支持的较小值 */
     ssapc_exchange_info_req(g_client_id, conn_id, &info);
+}
+
+/**
+ * @brief 取消配对（删除绑定）完成的回调，由 sle_remove_paired_remote_device() 异步触发
+ * @param addr 被删除配对的设备地址
+ * @param status 删除结果，ERRCODE_SLE_SUCCESS 表示成功
+ * @note 本回调运行于 SLE service 线程，不能阻塞或长时间等待；addr 指针由协议栈申请/释放，不可自行释放。
+ *       与连接回调是两条独立链路：删除配对不等于断链，也不代表设备被移除——
+ *       只是清掉了 NV 里的绑定信息（link_key 等），下次连接需要重新配对。
+ *       本工程三处调用 sle_remove_paired_remote_device（发现设备时清旧配对、
+ *       auth/pair 失败时清坏 key）最终都会回到这里。
+ *       本回调只打日志：配对状态由协议栈维护，需要时用 sle_get_pair_state(addr, &state) 查询
+ *       （同步返回，取值为 sle_pair_state_t 的 NONE / PAIRING / PAIRED）。
+ */
+static void sle_pair_remove_cb(const sle_addr_t *addr, errcode_t status)
+{
+    SLE_CLIENT_LOG("sle_pair_remove_cb: addr_type=%u, addr=%02X:%02X:%02X:%02X:%02X:%02X, status=0x%02X",
+                   (unsigned int)addr->type, (unsigned int)addr->addr[0], (unsigned int)addr->addr[1],
+                   (unsigned int)addr->addr[2], (unsigned int)addr->addr[3], (unsigned int)addr->addr[4],
+                   (unsigned int)addr->addr[5], (unsigned int)status);
 }
 
 static void sle_read_rssi_cb(uint16_t conn_id, int8_t rssi, errcode_t status)
@@ -661,12 +702,6 @@ static void sle_set_phy_cb(uint16_t conn_id, errcode_t status, const sle_set_phy
     unused(conn_id);
     unused(status);
     unused(param);
-}
-
-static void sle_pair_remove_cb(const sle_addr_t *addr, errcode_t status)
-{
-    unused(addr);
-    unused(status);
 }
 
 static void ssapc_find_structure_cb(uint8_t client_id,
@@ -773,10 +808,10 @@ static int sle_client_init(void *data)
     g_connect_cbk.connect_param_update_cb = sle_connect_param_update_cb;
     g_connect_cbk.auth_complete_cb = sle_auth_complete_cb;
     g_connect_cbk.pair_complete_cb = sle_pair_complete_cb;
+    g_connect_cbk.pair_remove_cb = sle_pair_remove_cb;
     g_connect_cbk.read_rssi_cb = sle_read_rssi_cb;
     g_connect_cbk.low_latency_cb = sle_low_latency_cb;
     g_connect_cbk.set_phy_cb = sle_set_phy_cb;
-    g_connect_cbk.pair_remove_cb = sle_pair_remove_cb;
 
     g_ssapc_cbk.find_structure_cb = ssapc_find_structure_cb;
     g_ssapc_cbk.ssapc_find_property_cbk = ssapc_find_property_cb;
