@@ -115,7 +115,6 @@ typedef struct {
     uint16_t conn_id;        /*!< 协议栈分配的连接句柄；未建链时为 CONN_ID_INVALID */
     uint16_t ssap_handle;    /*!< 预留：SSAP 服务发现句柄，当前未使用 */
     conn_state_t conn_state; /*!< 连接状态，兼作槽位占用判据（见 conn_slot_in_use） */
-    bool paired;             /*!< 是否已完成配对，由 pair_complete_cb 更新 */
     chip_type_t type;        /*!< 芯片类型，由 0xFF 段内层 TLV 的 T=0x02 解析，未识别为 UNKNOWN */
     uint8_t vendor_code;     /*!< 厂商代码，由 0xFF 段内层 TLV 的 T=0x01 解析，约定只有 1 字节 */
     char name[32];           /*!< 广播设备名，来自 0x0A/0x0B 段，最多 31 字符 + 结束符 */
@@ -213,7 +212,7 @@ static conn_ctx_t *conn_find_by_addr(const sle_addr_t *addr)
  * @note 本函数自身保证"一个地址只占一个槽位"：先判重，命中直接返回，绝不再占新槽。
  *       重复占槽会撑满连接表，且断开时只能回收其中一个，剩下的 conn_state 永远非
  *       DISCONNECTED，成为释放不掉的僵尸槽位。⚠ 复用时不重置任何字段：该槽位可能正在
- *       连接或已连接，重置 conn_id / conn_state 会打断现有连接，type / name / paired 也会丢失；
+ *       连接或已连接，重置 conn_id / conn_state 会打断现有连接，type / name 也会丢失；
  *       只有新建槽位才做初始化（conn_state = WILL_CONNECT）。
  *       代价：连接失败/超时必须释放槽位，否则该地址被永久判为"已登记"而不再重连。
  *       释放点：seek_result_cb 连接失败分支、DISCONNECTED 回调。
@@ -235,7 +234,6 @@ static conn_ctx_t *conn_alloc_by_addr(const sle_addr_t *addr)
     memcpy_s(&ctx->addr, sizeof(sle_addr_t), addr, sizeof(sle_addr_t));
     ctx->conn_id = CONN_ID_INVALID;            /* 占位：真实 conn_id 在 CONNECTED 回调里补 */
     ctx->conn_state = CONN_STATE_WILL_CONNECT; /* 待发起连接，槽位自此置为占用 */
-    ctx->paired = false;
     /* 广播解析字段先清空，避免槽位未走 memset 就被复用时残留上一台设备的数据 */
     ctx->type = UNKNOWN;
     ctx->vendor_code = 0;
