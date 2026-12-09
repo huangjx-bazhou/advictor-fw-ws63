@@ -109,6 +109,8 @@ typedef enum {
  *       → 发起连接置 CONNECTING → CONNECTED 补真实 conn_id 并置 CONNECTED
  *       → DISCONNECTED 回调 memset 清零（conn_state 归 0 即 DISCONNECTED）回收。
  *       广播里的 type / name 只有扫描阶段可见，所以必须先存进上下文供连接后使用。
+ *       data_parsed 标记广播是否已解析：置位后同一槽位不再重复解析（同一设备每次广播内容一致），
+ *       槽位 memset 回收或被 conn_alloc_by_addr 重新初始化时一并清 0，新设备照常解析。
  */
 typedef struct {
     sle_addr_t addr;         /*!< 设备地址（地址类型 + 6 字节 MAC），比较时按整个结构比较 */
@@ -117,6 +119,7 @@ typedef struct {
     conn_state_t conn_state; /*!< 连接状态，兼作槽位占用判据（见 conn_slot_in_use） */
     chip_type_t type;        /*!< 芯片类型，由 0xFF 段内层 TLV 的 T=0x02 解析，未识别为 UNKNOWN */
     uint8_t vendor_code;     /*!< 厂商代码，由 0xFF 段内层 TLV 的 T=0x01 解析，约定只有 1 字节 */
+    bool data_parsed;        /*!< 广播数据是否已解析过：true 后不再重复调用 sle_parse_announce_data */
     char name[32];           /*!< 广播设备名，来自 0x0A/0x0B 段，最多 31 字符 + 结束符 */
 } conn_ctx_t;
 
@@ -191,7 +194,8 @@ static conn_ctx_t *conn_find_by_id(uint16_t conn_id)
  * @param addr 设备地址，来自扫描回调或连接回调
  * @return 命中的槽位指针；未找到返回 NULL
  * @note 只查占用槽位（conn_state != DISCONNECTED），比较整个 sle_addr_t（地址类型 + 6 字节 MAC），
- *       不只是 MAC。用途：扫描时判重、CONNECTED 找回预分配槽位、DISCONNECTED 兜底定位。
+ *       不只是 MAC。用途：conn_alloc_by_addr 里做地址判重（一个地址只占一个槽）、
+ *       CONNECTED 找回预分配槽位、DISCONNECTED 兜底定位。
  *       限制：两台设备地址相同（如都未烧 MAC、默认全 0）时无法区分，只返回第一个匹配，
  *       这种场景只能靠 conn_id 区分（见 conn_find_by_id）。
  */
@@ -214,8 +218,10 @@ static conn_ctx_t *conn_find_by_addr(const sle_addr_t *addr)
  *       DISCONNECTED，成为释放不掉的僵尸槽位。⚠ 复用时不重置任何字段：该槽位可能正在
  *       连接或已连接，重置 conn_id / conn_state 会打断现有连接，type / name 也会丢失；
  *       只有新建槽位才做初始化（conn_state = WILL_CONNECT）。
- *       代价：连接失败/超时必须释放槽位，否则该地址被永久判为"已登记"而不再重连。
- *       释放点：seek_result_cb 连接失败分支、DISCONNECTED 回调。
+ *       调用方 seek_result_cb 不再自己判重，全靠本函数合并同地址的重复上报，所以本函数
+ *       必须保持"命中即复用、绝不新占槽"的语义，否则一个地址会占满多个槽。
+ *       释放点：seek_result_cb 连接失败分支（仅 conn_id 仍为占位值时）、DISCONNECTED 回调。
+ *       即使某个槽位漏释放，也不会再把设备挡住：seek_result_cb 每次上报都会重新发起连接。
  */
 static conn_ctx_t *conn_alloc_by_addr(const sle_addr_t *addr)
 {
@@ -237,6 +243,7 @@ static conn_ctx_t *conn_alloc_by_addr(const sle_addr_t *addr)
     /* 广播解析字段先清空，避免槽位未走 memset 就被复用时残留上一台设备的数据 */
     ctx->type = UNKNOWN;
     ctx->vendor_code = 0;
+    ctx->data_parsed = false;
     memset_s(ctx->name, sizeof(ctx->name), 0, sizeof(ctx->name));
     return ctx;
 }
@@ -508,8 +515,15 @@ static void sle_parse_announce_data(conn_ctx_t *ctx, const uint8_t *data, uint8_
  * @brief 扫描结果回调，注册在 g_seek_cbk.seek_result_cb，每收到一包广播/扫描响应调用一次
  * @param seek_result_data 扫描结果：对端地址、RSSI、广播数据等
  * @note 运行于 SLE service 线程，不能阻塞；本函数内不做任何重活，只解析+发连接请求。
- *       处理顺序：打印 → 判重（已登记的直接跳过）→ 预分配槽位 → 解析广播写入槽位 → 发起连接。
+ *       处理顺序：打印 → 取/建槽位 → 解析广播写入槽位 → 发起连接。
+ *       这里不做"已登记就跳过"的判重：同一设备每秒会被上报多次，重复的地址由
+ *       conn_alloc_by_addr 合并到同一个槽位（一个地址只占一个槽），因此每次上报都会
+ *       重新解析一次广播并重发一次连接请求——
+ *         · 已连接（conn_id 有效）的槽位：协议栈会拒绝重复连接，槽位不受影响；
+ *         · 预分配后从未建链的槽位：重发的请求正好让它有机会连上，协议栈"异步失败不回调"
+ *           时也不会把设备永久挡在门外。
  *       槽位在扫描阶段就分配，是因为广播数据只在这里拿得到；CONNECTED 回调只负责补 conn_id。
+ *       广播只在槽位第一次解析时才解析（ctx->data_parsed），重复上报不会重复解析。
  *       "有多少连多少"：不设连接数量上限，只受连接表 MAX_CONN 约束，表满则丢弃新设备。
  */
 static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
@@ -543,20 +557,8 @@ static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
         SLE_CLIENT_LOG("seek result data is NULL, length=%u", (unsigned int)seek_result_data->data_length);
     }
 
-    /* 已登记的设备（正在连接或已连接）不再重复处理：同一设备每秒会被上报多次。
-     * 这里判重的目的是"不重复发起连接"，与 conn_alloc_by_addr 内部那道判重不同——
-     * 后者是保证"一个地址只占一个槽位"的数据结构兜底，两者都要有。 */
-    conn_ctx_t *existing = conn_find_by_addr(&seek_result_data->addr);
-    if (NULL != existing) {
-        SLE_CLIENT_LOG("device %02X:%02X:%02X:%02X:%02X:%02X already known, conn_id=%u(65535=connecting), skip\r\n",
-                       (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
-                       (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
-                       (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
-                       (unsigned int)existing->conn_id);
-        return;
-    }
-
-    /* 提前占槽位；连接成功后由 CONNECTED 回调补 conn_id */
+    /* 不在这里判重：同一地址由 conn_alloc_by_addr 合并为一个槽位，重复上报只是重发连接请求。
+     * 已连接的槽位重发会被协议栈拒绝（conn_id 有效时下面不清槽），从未建链的槽位则借此重试。 */
     conn_ctx_t *ctx = conn_alloc_by_addr(&seek_result_data->addr);
     if (NULL == ctx) {
         /* 连接表满了，无法登记新设备，直接丢弃该广播 */
@@ -567,34 +569,49 @@ static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
         return;
     }
 
-    /* 广播数据只有扫描阶段能拿到，连接后不再上报，所以在这里就解析并写入该设备的上下文 */
-    sle_parse_announce_data(ctx, seek_result_data->data, seek_result_data->data_length);
+    /* 广播数据只有扫描阶段能拿到，连接后不再上报，所以在这里就解析并写入该设备的上下文。
+     * 同一设备每秒会上报多次且内容一致，解析一次即可：调用过就把 data_parsed 置位，
+     * 后续上报不再重复解析（这一包没解析出 type 也不再重试，视为该设备的广播里就没有该字段）。
+     * 只有槽位回收后重建（memset / conn_alloc_by_addr 初始化）才会清回 false，重新解析。 */
+    if (!ctx->data_parsed) {
+        sle_parse_announce_data(ctx, seek_result_data->data, seek_result_data->data_length);
+        ctx->data_parsed = true;
+    }
 
-    SLE_CLIENT_LOG("found %02X:%02X:%02X:%02X:%02X:%02X, type=%d, name=%s, connecting\r\n",
+    SLE_CLIENT_LOG("found %02X:%02X:%02X:%02X:%02X:%02X, type=%d, name=%s, conn_id=%u\r\n",
                    (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
                    (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
                    (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
-                   (int)ctx->type, ctx->name);
+                   (int)ctx->type, ctx->name, (unsigned int)ctx->conn_id);
 
-    /* 先删除旧配对记录 再连接（避免两端 link_key 不一致导致 0x8000600D / 0x1B 断链循环） */
-    sle_remove_paired_remote_device(&ctx->addr);
+    /* 直接发起连接：不再调用 sle_remove_paired_remote_device()。
+     * 该接口是异步的（要操作 NV 并回调 sle_pair_remove_cb），紧跟着发 connect 会和它抢
+     * 协议栈连接/配对状态机；多设备连续上报时实测只有第一台连上，其余卡在 connecting，
+     * 并触发应用核看门狗复位。当前方案不配对，不会产生新的 link_key，无需清旧配对。 */
     errcode_t ret = sle_connect_remote_device(&ctx->addr);
     if (ERRCODE_SLE_SUCCESS == ret) {
-        ctx->conn_state = CONN_STATE_CONNECTING; /* 连接请求已发出，等 CONNECTED 回调 */
-    } else {
-        /* 发起连接就失败：释放本次新建的槽位，否则该地址一直被判为"已登记"，
-         * 后续再扫到只会 skip，永远不会重试连接。
-         * 只清 conn_id 仍为占位值的槽位——conn_alloc_by_addr 也可能返回复用的已有槽位，
-         * 那是正在连接/已连接的设备，不能因为一次重复发起失败就把它的上下文清掉。 */
-        SLE_CLIENT_LOG("connect to %02X:%02X:%02X:%02X:%02X:%02X failed, ret=0x%x\r\n",
-                       (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
-                       (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
-                       (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
-                       (unsigned int)ret);
+        /* 已连接的槽位不要被降级回 CONNECTING：conn_id 有效说明连接已建立，
+         * 重发的请求只会走 CONNECTED 回调再确认一次，状态保持不变即可 */
         if (CONN_ID_INVALID == ctx->conn_id) {
-            memset_s(ctx, sizeof(conn_ctx_t), 0, sizeof(conn_ctx_t)); /* conn_state 归 0 = 已断开，槽位回收 */
+            ctx->conn_state = CONN_STATE_CONNECTING; /* 连接请求已发出，等 CONNECTED 回调 */
         }
+        return;
     }
+
+    /* 失败按 conn_id 分两种，都不刷无意义的日志：
+     *   conn_id 有效 → 槽位已经建过链，每次广播都重发连接请求，协议栈拒绝是正常现象，
+     *                  不动槽位也不打印，否则已连接的设备会每秒刷一条失败日志。
+     *   conn_id 仍是占位值 → 从来没连上过，释放槽位，下一次上报会重新登记再连（自愈）。 */
+    if (CONN_ID_INVALID != ctx->conn_id) {
+        return;
+    }
+
+    SLE_CLIENT_LOG("connect to %02X:%02X:%02X:%02X:%02X:%02X failed, ret=0x%x\r\n",
+                   (unsigned int)seek_result_data->addr.addr[0], (unsigned int)seek_result_data->addr.addr[1],
+                   (unsigned int)seek_result_data->addr.addr[2], (unsigned int)seek_result_data->addr.addr[3],
+                   (unsigned int)seek_result_data->addr.addr[4], (unsigned int)seek_result_data->addr.addr[5],
+                   (unsigned int)ret);
+    memset_s(ctx, sizeof(conn_ctx_t), 0, sizeof(conn_ctx_t)); /* conn_state 归 0 = 已断开，槽位回收 */
 }
 
 /**
@@ -800,8 +817,8 @@ static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errco
  * @note 本回调运行于 SLE service 线程，不能阻塞或长时间等待；addr 指针由协议栈申请/释放，不可自行释放。
  *       与连接回调是两条独立链路：删除配对不等于断链，也不代表设备被移除——
  *       只是清掉了 NV 里的绑定信息（link_key 等），下次连接需要重新配对。
- *       本工程三处调用 sle_remove_paired_remote_device（发现设备时清旧配对、
- *       auth/pair 失败时清坏 key）最终都会回到这里。
+ *       本工程两处调用 sle_remove_paired_remote_device（auth / pair 失败时清坏 key）
+ *       最终都会回到这里；连接前不再调用它（异步 remove 会与 connect 抢状态机）。
  *       本回调只打日志：配对状态由协议栈维护，需要时用 sle_get_pair_state(addr, &state) 查询
  *       （同步返回，取值为 sle_pair_state_t 的 NONE / PAIRING / PAIRED）。
  */
