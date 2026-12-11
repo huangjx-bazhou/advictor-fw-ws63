@@ -7,11 +7,12 @@
 #include <sle_ssap_client.h>
 #include <soc_osal.h>
 
+#include "sle_ssapc.h"
+
 #define SLE_CLIENT_LOG(fmt, ...) osal_printk("[sle client] " fmt "\r\n", ##__VA_ARGS__)
 
 static sle_announce_seek_callbacks_t g_seek_cbk = {0};
 static sle_connection_callbacks_t g_connect_cbk = {0};
-static ssapc_callbacks_t g_ssapc_cbk = {0};
 
 /** 应用 UUID：作为入参传给 ssapc_register_client，标识本客户端（多连接共用一个）。
  *  当前全 0 也能注册成功；若后续要与服务端做 UUID 匹配，按协议填成约定值 */
@@ -19,7 +20,7 @@ static sle_uuid_t g_client_uuid = {0};
 
 /** SSAP 客户端 ID：SLE 使能后由 ssapc_register_client 回填（出参），
  *  后续 ssapc_exchange_info_req / write / read 都用它作为客户端标识 */
-static uint8_t g_client_id = 0;
+uint8_t g_client_id = 0;
 
 /**
  * @brief SLE 广播数据类型，即广播 TLV 段里的 T（类型）字段
@@ -383,6 +384,12 @@ static void sle_enable_cb(errcode_t status)
 
     SLE_CLIENT_LOG("ssapc_register_client ok, client_id=%u", (unsigned int)g_client_id);
 
+    /* 强制使用默认 client_id=0：官方 SSAP 样例（含 sle_speed_client）都硬编码 0，
+     * 注册返回的 id（实测为 1）虽然有效，但本工程用它发 write/read 时服务端收不到，
+     * 置 0 后所有 SSAP 请求与样例一致。注册动作本身保留（初始化客户端模块）。 */
+    //g_client_id = 0;
+    //SLE_CLIENT_LOG("client_id forced to 0 for SSAP requests");
+
     /* 开始扫描 */
     sle_start_scan();
 }
@@ -624,8 +631,8 @@ static void sle_seek_result_cb(sle_seek_result_info_t *seek_result_data)
  * @note CONNECTED 分支：
  *       1) conn_alloc_by_addr 按 addr 取/建槽位（复用扫描阶段预分配的，保留已解析的 type/name），
  *          补上真实 conn_id、置 CONN_STATE_CONNECTED；表满则断开拒绝。
- *       2) 仅当 pair_state == SLE_PAIR_NONE 时才决定后续：WS63 走配对（MTU 交换放在
- *          pair_complete_cb 成功后），其它芯片直接发 MTU 交换，不配对。
+ *       2) 仅当 pair_state == SLE_PAIR_NONE 时发起配对（所有芯片一律配对，不再分流）：
+ *          MTU 交换统一放在 pair_complete_cb 配对成功后，见 sle_pair_complete_cb。
  *       ⚠ 隐患：conn_alloc_by_addr 按 addr 判重，若两台设备地址相同（如都未烧 MAC、全 0），
  *         会复用同一槽位并覆盖 conn_id，使先建立的那条连接失去上下文。这是地址判重的固有局限。
  *       DISCONNECTED 分支：优先按 conn_id 找回槽位（已建链的正常路径）；找不到时退化为按 addr 找
@@ -668,17 +675,13 @@ static void sle_connect_state_changed_cb(uint16_t conn_id,
                            (unsigned int)addr->addr[4], (unsigned int)addr->addr[5], (int)ctx->type);
 
             if (SLE_PAIR_NONE == pair_state) {
-                if (WS63 == ctx->type) {
-                    /* WS63 服务端：先配对，MTU 交换放到 pair_complete_cb 里做（配对成功后才发） */
-                    sle_pair_remote_device(addr);
-                } else {
-                    /* 其它芯片（BS21E 等）：不配对，直接发起 MTU 交换。
-                     * UNKNOWN 也走这里——广播里没解析出类型时不能让连接卡住 */
-                    ssap_exchange_info_t info = {0};
-                    info.mtu_size = 1500;
-                    info.version = 1;
-                    ssapc_exchange_info_req(g_client_id, conn_id, &info);
-                }
+                /* 一律先配对，不再按芯片类型分流：
+                 * 2026-12-11 实测——客户端不配对时，BS21E 服务端切 4M PHY 返回
+                 * ERRCODE_SLE_STATUS_ERR(0x8000600a)（状态错误），无论放在 read 回调还是
+                 * 连接参数更新回调都一样；BS21E 官方样例（sle_uart_client / dma_lli）都是
+                 * 连接后先配对、配对完成才切 PHY。MTU 交换统一放到 pair_complete_cb
+                 * 配对成功后发起（原 WS63 专用路径，见 sle_pair_complete_cb）。 */
+                sle_pair_remote_device(addr);
             }
         } break;
         case SLE_ACB_STATE_DISCONNECTED:
@@ -785,9 +788,12 @@ static void sle_auth_complete_cb(uint16_t conn_id,
  *       回调运行于 SLE service 线程，不能阻塞或长时间等待。
  *       失败时删除配对是为了清掉"半成品"绑定：若一端写入了 link_key、另一端没写成，
  *       下次连接会因 key 不一致反复报 0x8000600D → 0x1B 配对失败断链。
- *       实际触发场景：CONNECTED 分支按 ctx->type 判定，只有 WS63 才调 sle_pair_remote_device()，
- *       所以本回调只对 WS63 服务端触发；其它芯片（BS21E 等）不配对、直接在 CONNECTED 分支发
- *       MTU 交换，不会走到这里。也就是下面的 MTU 交换只服务 WS63 这一路，成功后才发。
+ *       实际触发场景：CONNECTED 分支发现 pair_state == SLE_PAIR_NONE 就调 sle_pair_remote_device()，
+ *       所有芯片（WS63 / BS21E / UNKNOWN）都走配对 → 本回调对所有连接都可能触发。
+ *       配对成功后在这里发 MTU 交换，请求值按对端协议栈上限分档：
+ *       WS63/WS63E 支持 1500（speed_server 用 1200 字节包实测跑通过）；
+ *       BS 系列及 UNKNOWN（BS21E 广播无 0xFF 段，解析为 UNKNOWN）上限只有 520
+ *       ——2026-12-11 实测请求 1500 会被 BS21E 协议栈判非法、回落到默认 251。
  */
 static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errcode_t status)
 {
@@ -802,8 +808,15 @@ static void sle_pair_complete_cb(uint16_t conn_id, const sle_addr_t *addr, errco
         return;
     }
 
+    /* 按连接槽位里的芯片类型选 MTU 请求值；槽位找不到时保守取 520（所有芯片都支持） */
+    conn_ctx_t *ctx = conn_find_by_id(conn_id);
+    uint32_t mtu = 520;
+    if (NULL != ctx && (WS63 == ctx->type || WS63E == ctx->type)) {
+        mtu = 1500;
+    }
+
     ssap_exchange_info_t info = {0};
-    info.mtu_size = 1500;
+    info.mtu_size = mtu;
     info.version = 1;
 
     /* 发起 MTU 交换（异步，结果不回调到本函数），最终生效的是两端都支持的较小值 */
@@ -851,92 +864,6 @@ static void sle_set_phy_cb(uint16_t conn_id, errcode_t status, const sle_set_phy
     unused(param);
 }
 
-static void ssapc_find_structure_cb(uint8_t client_id,
-                                    uint16_t conn_id,
-                                    ssapc_find_service_result_t *service,
-                                    errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(service);
-    unused(status);
-}
-
-static void ssapc_find_property_cb(uint8_t client_id,
-                                   uint16_t conn_id,
-                                   ssapc_find_property_result_t *property,
-                                   errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(property);
-    unused(status);
-}
-
-static void ssapc_find_structure_complete_cb(uint8_t client_id,
-                                             uint16_t conn_id,
-                                             ssapc_find_structure_result_t *structure_result,
-                                             errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(structure_result);
-    unused(status);
-}
-
-static void ssapc_read_cfm_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *read_data, errcode_t status)
-{
-
-    unused(client_id);
-    unused(conn_id);
-    unused(read_data);
-    unused(status);
-}
-
-static void ssapc_read_by_uuid_complete_cb(uint8_t client_id,
-                                           uint16_t conn_id,
-                                           ssapc_read_by_uuid_cmp_result_t *cmp_result,
-                                           errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(cmp_result);
-    unused(status);
-}
-
-static void ssapc_write_cfm_cb(uint8_t client_id,
-                               uint16_t conn_id,
-                               ssapc_write_result_t *write_result,
-                               errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(write_result);
-    unused(status);
-}
-
-static void ssapc_exchange_info_cb(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_t *param, errcode_t status)
-{
-    SLE_CLIENT_LOG("ssapc_exchange_info_cb: client_id=%u, conn_id=%u, mtu_size=%u, version=%u, status=0x%02X",
-                   (unsigned int)client_id, (unsigned int)conn_id, (unsigned int)param->mtu_size,
-                   (unsigned int)param->version, (unsigned int)status);
-}
-
-static void ssapc_notification_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data, errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(data);
-    unused(status);
-}
-
-static void ssapc_indication_cb(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data, errcode_t status)
-{
-    unused(client_id);
-    unused(conn_id);
-    unused(data);
-    unused(status);
-}
 
 static int sle_client_init(void *data)
 {
@@ -960,19 +887,9 @@ static int sle_client_init(void *data)
     g_connect_cbk.low_latency_cb = sle_low_latency_cb;
     g_connect_cbk.set_phy_cb = sle_set_phy_cb;
 
-    g_ssapc_cbk.find_structure_cb = ssapc_find_structure_cb;
-    g_ssapc_cbk.ssapc_find_property_cbk = ssapc_find_property_cb;
-    g_ssapc_cbk.find_structure_cmp_cb = ssapc_find_structure_complete_cb;
-    g_ssapc_cbk.read_cfm_cb = ssapc_read_cfm_cb;
-    g_ssapc_cbk.read_by_uuid_cmp_cb = ssapc_read_by_uuid_complete_cb;
-    g_ssapc_cbk.write_cfm_cb = ssapc_write_cfm_cb;
-    g_ssapc_cbk.exchange_info_cb = ssapc_exchange_info_cb;
-    g_ssapc_cbk.notification_cb = ssapc_notification_cb;
-    g_ssapc_cbk.indication_cb = ssapc_indication_cb;
-
     sle_announce_seek_register_callbacks(&g_seek_cbk);
     sle_connection_register_callbacks(&g_connect_cbk);
-    ssapc_register_callbacks(&g_ssapc_cbk);
+    sle_ssapc_callbacks_register();
 
     return enable_sle();
 }
